@@ -86,7 +86,33 @@ public class PostService {
                 parsed == null ? null : parsed.time(),
                 parsed == null ? null : parsed.id(),
                 pageSize + 1);
+        return assemblePage(rows, pageSize);
+    }
 
+    /**
+     * 朋友圈搜索：文案包含关键词的动态，按 posted_at DESC 游标分页，
+     * 返回结构与时间线完全一致（App 直接复用同一套动态卡片渲染）。
+     */
+    public PageResponse<PostResponse> search(String cursor, Integer limit, String query) {
+        String keyword = query == null ? "" : query.trim();
+        if (keyword.isEmpty()) {
+            return new PageResponse<>(List.of(), null);
+        }
+        if (keyword.length() > 100) {
+            keyword = keyword.substring(0, 100);
+        }
+        int pageSize = clamp(limit, 20, 1, 50);
+        CursorUtil.Cursor parsed = CursorUtil.parse(cursor);
+        List<Post> rows = posts.search(
+                keyword,
+                parsed == null ? null : parsed.time(),
+                parsed == null ? null : parsed.id(),
+                pageSize + 1);
+        return assemblePage(rows, pageSize);
+    }
+
+    /** 把多取了一条的 rows 裁成 pageSize 并组装响应 + 游标。 */
+    private PageResponse<PostResponse> assemblePage(List<Post> rows, int pageSize) {
         boolean hasMore = rows.size() > pageSize;
         if (hasMore) {
             rows = new ArrayList<>(rows.subList(0, pageSize));

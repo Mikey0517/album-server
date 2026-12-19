@@ -77,6 +77,34 @@ public class PostRepository {
         return jdbc.query(sql.toString(), MAPPER, args.toArray());
     }
 
+    /**
+     * 朋友圈动态搜索：文案包含关键词（不区分英文字母大小写），
+     * 按 (posted_at, id) 降序 + 游标分页，口径与 [page] 完全一致。
+     *
+     * 关键词里的 % / _ / \ 都按字面匹配（ESCAPE '\'），
+     * 不把用户输入当通配符。
+     */
+    public List<Post> search(String keyword, String cursorTime, Long cursorId, int limitPlusOne) {
+        String escaped = keyword.toLowerCase()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+        List<Object> args = new ArrayList<>();
+        StringBuilder sql = new StringBuilder(BASE_SELECT)
+                .append(" WHERE p.deleted_at IS NULL AND p.content IS NOT NULL")
+                .append(" AND lower(p.content) LIKE ? ESCAPE '\\'");
+        args.add("%" + escaped + "%");
+        if (cursorTime != null && cursorId != null) {
+            sql.append(" AND (p.posted_at < ? OR (p.posted_at = ? AND p.id < ?))");
+            args.add(cursorTime);
+            args.add(cursorTime);
+            args.add(cursorId);
+        }
+        sql.append(" ORDER BY p.posted_at DESC, p.id DESC LIMIT ?");
+        args.add(limitPlusOne);
+        return jdbc.query(sql.toString(), MAPPER, args.toArray());
+    }
+
     /** 同月同日的往年动态（不含今年），用于“那年今日”。 */
     public List<Post> onThisDay(String monthDay, int currentYear) {
         return jdbc.query(BASE_SELECT + """

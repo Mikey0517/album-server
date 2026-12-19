@@ -40,6 +40,18 @@ public class PostController {
         return postService.page(cursor, limit);
     }
 
+    /**
+     * 朋友圈搜索：文案包含关键词的动态，游标分页。
+     * 路由是字面量 /search，优先于 /{id} 匹配。
+     */
+    @GetMapping("/search")
+    public PageResponse<PostResponse> search(
+            @RequestParam("q") String q,
+            @RequestParam(value = "cursor", required = false) String cursor,
+            @RequestParam(value = "limit", required = false, defaultValue = "20") Integer limit) {
+        return postService.search(cursor, limit, q);
+    }
+
     /** multipart 发布：content 可选，files 可选，但两者不能同时为空。 */
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public Map<String, Object> create(
