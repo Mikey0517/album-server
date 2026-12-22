@@ -126,9 +126,14 @@ server {
     listen 80;
     server_name mikey.fucku.top;
 
-    client_max_body_size 600m;
-    proxy_read_timeout 300s;
-    proxy_send_timeout 300s;
+    # 与后端请求上限（默认 10GB）对齐；大视频不要再卡在 600m
+    client_max_body_size 12g;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    # 不把整个请求体缓存在 nginx 磁盘上，直接流式转发给后端
+    proxy_request_buffering off;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
 
     location /album/ {
         # 末尾的 / 关键：/album/api/x -> /api/x
@@ -191,8 +196,12 @@ http://192.168.1.100:8000/album/admin/index.html
 
 ### nginx 必改项
 
-- `client_max_body_size 600m`：nginx 默认 1MB，大视频会被 413 拦截。
-- `proxy_read_timeout 300s` / `proxy_send_timeout 300s`：视频 ffmpeg 处理可能超过 60s。
+- `client_max_body_size`：nginx 默认 1MB，大视频会被 413 拦截；调成不低于后端
+  单请求上限（默认 10GB，示例用 `12g`）。
+- `proxy_request_buffering off`：长视频请求体不先在 nginx 落盘，直接流式转给后端
+  （否则 nginx 所在磁盘要有整个视频大小的空间）。
+- `proxy_read_timeout` / `proxy_send_timeout` 至少 1800s（示例 3600s）：大视频处理、
+  慢速上传都可能超过 60s。
 - 如果以后改用 HTTPS，App 地址填 `https://...`；当前没有处理自签证书。
 - Web 前端跨域访问时，把域名加入 `ALLOWED_ORIGINS`，例如
   `ALLOWED_ORIGINS=http://mikey.fucku.top`；原生 App 的 HTTP 请求不涉及 CORS。
@@ -257,14 +266,24 @@ docker compose exec album id
 | `APK_MIRROR` | `mirrors.aliyun.com` | 构建时 Alpine apk 镜像源；海外服务器可置空 |
 | `DATA_DIR` | `/data` | 数据库与媒体根目录（容器内） |
 | `CONTEXT_PATH` | 空 | 可选 context path；方案 A 留空，方案 B 设 `/album` |
-| `MAX_UPLOAD_SIZE` | `524288000` | 单文件上限，字节（默认 500MB） |
+| `MAX_UPLOAD_SIZE` | `8589934592` | 单文件上限，字节（默认 8GB；同时决定 multipart 的 max-file-size 与业务层上限） |
+| `MAX_REQUEST_SIZE` | `10737418240` | 单请求上限，字节（默认 10GB；multipart max-request-size） |
+| `MAX_SWALLOW_SIZE` | `10737418240` | 超限后 Tomcat 最多还能读完多少请求体（默认 10GB，让客户端能收到 413 JSON） |
 | `TOKEN_DAYS` | `30` | 登录 token 有效期 |
 | `ALLOWED_ORIGINS` | `*` | CORS 白名单，逗号分隔 |
 | `UPLOAD_SECRET` | `change-me-in-production` | `/admin` 与发布/回滚/删除接口密钥，生产必改 |
 | `JAVA_OPTS` | `-Xms256m -Xmx512m -XX:+UseZGC` | JVM 参数 |
 
-Spring Boot multipart 上限在 `application.yml`（500MB 单文件 / 600MB 请求），
-`MAX_UPLOAD_SIZE` 是业务层兜底，两者同时生效。
+Spring Boot multipart 上限（`spring.servlet.multipart.max-file-size` /
+`max-request-size`）与业务层 `album.max-upload-size` 是同一组变量控制：
+单文件 `MAX_UPLOAD_SIZE`（默认 8GB）、单请求 `MAX_REQUEST_SIZE`（默认 10GB），
+两者同时生效。上传的临时分片目录固定为 `<DATA_DIR>/tmp`（在数据盘上，不能是
+容器根文件系统的 `/tmp`：根分区通常只有几 GB 空闲，长视频会把它写满）。
+
+> 27 分钟左右的 1080p 视频约 1.6GB。只要 nginx `client_max_body_size`、后端
+> multipart 上限、App 上传超时（朋友圈发布 2 小时发送 / 30 分钟处理）都对得上，
+> 大视频可以正常上传。App 走公网域名时，上传耗时按上行带宽算（1.6GB @ 10Mbps
+> 约 22 分钟），属于正常现象，不是卡死。
 
 ## JVM 内存调整
 

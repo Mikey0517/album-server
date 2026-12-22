@@ -129,6 +129,11 @@ public class PostRepository {
                 content, editedAt, id, authorId);
     }
 
+    /** 物理删除（仅用于「动态还没提交成功」时的手动回滚）。 */
+    public int deleteById(long id) {
+        return jdbc.update("DELETE FROM posts WHERE id = ?", id);
+    }
+
     /** 返回受影响行数，Service 用它区分 404 / 403。 */
     public int softDelete(long id, long authorId) {
         return jdbc.update(

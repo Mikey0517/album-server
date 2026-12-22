@@ -10,6 +10,8 @@ import com.example.album.repository.MediaRepository;
 import com.example.album.repository.PostRepository;
 import com.example.album.util.CursorUtil;
 import com.example.album.util.TimeUtil;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
@@ -27,6 +29,8 @@ import java.util.Set;
 @Service
 public class PostService {
 
+    private static final Logger log = LoggerFactory.getLogger(PostService.class);
+
     private static final int MAX_CONTENT_LENGTH = 5000;
     private static final int MAX_FILES = 20;
 
@@ -43,9 +47,8 @@ public class PostService {
     }
 
     /**
-     * 发布动态：文字和媒体至少有一项。媒体与帖子写入同一事务。
+     * 发布动态：文字和媒体至少有一项。媒体处理在事务外完成，最后用短 SQL 绑定。
      */
-    @Transactional(rollbackFor = Exception.class)
     public long create(long authorId, String content, MultipartFile[] files) throws IOException {
         String text = content == null ? null : content.trim();
         if (text != null && text.isEmpty()) {
@@ -70,13 +73,43 @@ public class PostService {
             throw new ApiException(400, "请输入内容或选择媒体");
         }
 
-        String postedAt = TimeUtil.now();
-        long postId = posts.insert(authorId, text, postedAt);
+        // 不在事务里处理媒体：SQLite 只有一条连接（Hikari pool=1），而大视频的
+        // hash / 落盘 / ffprobe 可能要几十秒。旧写法整个 create 在 @Transactional
+        // 里，处理期间唯一的连接被占住，/health 和其它接口全部 10 秒超时。
+        // 现在先逐条处理成未挂载的 media（post_id=NULL），全部成功后再用几条
+        // 短 SQL 把动态和媒体关联起来；失败则手动清理已落盘的条目。
+        List<Media> stored = new ArrayList<>();
         int order = 0;
-        for (MultipartFile file : validFiles) {
-            mediaService.store(file, postId, order++);
+        try {
+            for (MultipartFile file : validFiles) {
+                stored.add(mediaService.store(file, null, order++));
+            }
+            String postedAt = TimeUtil.now();
+            long postId = posts.insert(authorId, text, postedAt);
+            try {
+                for (int i = 0; i < stored.size(); i++) {
+                    medias.bindToPost(stored.get(i).id(), postId, i);
+                }
+            } catch (RuntimeException e) {
+                try {
+                    posts.deleteById(postId);
+                } catch (RuntimeException cleanup) {
+                    log.warn("回滚动态失败 postId={}: {}", postId, cleanup.toString());
+                }
+                throw e;
+            }
+            return postId;
+        } catch (IOException | RuntimeException e) {
+            for (Media media : stored) {
+                try {
+                    mediaService.deleteFilesAndRecord(media);
+                } catch (RuntimeException cleanup) {
+                    log.warn("清理未完成上传的媒体失败 mediaId={}: {}",
+                            media.id(), cleanup.toString());
+                }
+            }
+            throw e;
         }
-        return postId;
     }
 
     public PageResponse<PostResponse> page(String cursor, Integer limit) {
@@ -346,7 +379,6 @@ public class PostService {
      * 编辑动态前先上传、拿到 id 再随 PUT 提交：这里只落盘写 media(post_id = NULL)，
      * 不挂到任何动态上，所以用户中途放弃也不会留下「半条动态」。
      */
-    @Transactional(rollbackFor = Exception.class)
     public List<MediaResponse> uploadUnbound(MultipartFile[] files) throws IOException {
         List<MultipartFile> validFiles = new ArrayList<>();
         if (files != null) {
@@ -362,13 +394,29 @@ public class PostService {
         if (validFiles.size() > MAX_FILES) {
             throw new ApiException(400, "一次最多上传 " + MAX_FILES + " 个文件");
         }
-        List<MediaResponse> items = new ArrayList<>();
+        // 同样不在事务里处理媒体（见 create 的说明），失败时清理已写入的临时条目。
+        List<Media> stored = new ArrayList<>();
         int order = 0;
-        for (MultipartFile file : validFiles) {
-            Media media = mediaService.store(file, null, order++);
-            items.add(mediaService.toResponse(media));
+        try {
+            for (MultipartFile file : validFiles) {
+                stored.add(mediaService.store(file, null, order++));
+            }
+            List<MediaResponse> items = new ArrayList<>();
+            for (Media media : stored) {
+                items.add(mediaService.toResponse(media));
+            }
+            return items;
+        } catch (IOException | RuntimeException e) {
+            for (Media media : stored) {
+                try {
+                    mediaService.deleteFilesAndRecord(media);
+                } catch (RuntimeException cleanup) {
+                    log.warn("清理未完成上传的媒体失败 mediaId={}: {}",
+                            media.id(), cleanup.toString());
+                }
+            }
+            throw e;
         }
-        return items;
     }
 
     /**

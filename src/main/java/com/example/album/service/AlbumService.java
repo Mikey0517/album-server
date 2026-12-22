@@ -14,6 +14,8 @@ import com.example.album.repository.AlbumRepository;
 import com.example.album.repository.MediaRepository;
 import com.example.album.repository.UserRepository;
 import com.example.album.security.CurrentUser;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
@@ -27,6 +29,8 @@ import java.util.Set;
 
 @Service
 public class AlbumService {
+
+    private static final Logger log = LoggerFactory.getLogger(AlbumService.class);
 
     private static final int MAX_FILES = 30;
     private static final int MAX_TITLE_LENGTH = 40;
@@ -126,7 +130,6 @@ public class AlbumService {
         return result;
     }
 
-    @Transactional(rollbackFor = Exception.class)
     public List<MediaResponse> upload(CurrentUser user, long albumId, MultipartFile[] files)
             throws IOException {
         requireEditMedia(albumId, user);
@@ -145,25 +148,61 @@ public class AlbumService {
             throw new ApiException(400, "一次最多上传 " + MAX_FILES + " 个文件");
         }
 
+        // 不在事务里处理媒体：SQLite 只有一条连接，大视频 hash/落盘/ffprobe 要几十秒，
+        // 事务包住整个过程会让 /health 和其它接口在这段时间全部超时（见 PostService.create）。
         int sortOrder = medias.nextSortOrder(albumId);
+        List<Media> created = new ArrayList<>();
+        List<Media> linked = new ArrayList<>();
         List<MediaResponse> uploaded = new ArrayList<>();
-        for (MultipartFile file : validFiles) {
-            Media media = mediaService.store(file, null, sortOrder++);
-            java.util.Optional<Media> existing =
-                    medias.findByHashInAlbum(albumId, media.contentHash());
-            if (existing.isPresent() && existing.get().id() != media.id()) {
-                mediaService.deleteFilesAndRecord(media);
-                uploaded.add(mediaService.toResponse(existing.get()));
-            } else {
-                medias.addToAlbum(albumId, media.id(), media.sortOrder());
-                uploaded.add(mediaService.toResponse(media));
+        Long newCoverId = null;
+        try {
+            for (MultipartFile file : validFiles) {
+                Media media = mediaService.store(file, null, sortOrder++);
+                created.add(media);
+                java.util.Optional<Media> existing =
+                        medias.findByHashInAlbum(albumId, media.contentHash());
+                if (existing.isPresent() && existing.get().id() != media.id()) {
+                    mediaService.deleteFilesAndRecord(media);
+                    created.remove(media);
+                    uploaded.add(mediaService.toResponse(existing.get()));
+                } else {
+                    medias.addToAlbum(albumId, media.id(), media.sortOrder());
+                    linked.add(media);
+                    uploaded.add(mediaService.toResponse(media));
+                }
             }
+            Album album = albums.findById(albumId).orElseThrow();
+            if (album.coverMediaId() == null && !uploaded.isEmpty()) {
+                newCoverId = uploaded.get(0).id();
+                albums.updateCover(albumId, newCoverId);
+            }
+            return uploaded;
+        } catch (IOException | RuntimeException e) {
+            // 手动回滚：先解除已加进相册的关联，再删掉本次新建的媒体（无引用才删文件）。
+            if (newCoverId != null) {
+                try {
+                    albums.clearCoverIfMatches(albumId, newCoverId);
+                } catch (RuntimeException cleanup) {
+                    log.warn("回滚相册封面失败 albumId={}: {}", albumId, cleanup.toString());
+                }
+            }
+            for (Media media : linked) {
+                try {
+                    medias.removeFromAlbum(albumId, media.id());
+                } catch (RuntimeException cleanup) {
+                    log.warn("回滚相册关联失败 mediaId={}: {}", media.id(), cleanup.toString());
+                }
+            }
+            for (Media media : created) {
+                try {
+                    mediaService.deleteFilesAndRecord(media);
+                } catch (RuntimeException cleanup) {
+                    log.warn("清理未完成上传的相册媒体失败 mediaId={}: {}",
+                            media.id(), cleanup.toString());
+                }
+            }
+            throw e;
         }
-        Album album = albums.findById(albumId).orElseThrow();
-        if (album.coverMediaId() == null && !uploaded.isEmpty()) {
-            albums.updateCover(albumId, uploaded.get(0).id());
-        }
-        return uploaded;
     }
 
     @Transactional

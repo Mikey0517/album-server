@@ -3,8 +3,10 @@ server:
   servlet:
     context-path: ${CONTEXT_PATH:}
   tomcat:
-    max-http-form-post-size: 600MB
-    max-swallow-size: 600MB
+    # 大视频上传：请求体上限与「超限后还能吞掉多少」都跟着请求上限走，
+    # 这样超限时 Tomcat 能读完请求体，客户端能收到 413 JSON 而不是连接被重置。
+    max-http-form-post-size: ${MAX_REQUEST_SIZE:10737418240}
+    max-swallow-size: ${MAX_SWALLOW_SIZE:10737418240}
 
 spring:
   datasource:
@@ -18,12 +20,17 @@ spring:
     property-naming-strategy: SNAKE_CASE
   servlet:
     multipart:
-      max-file-size: 500MB
-      max-request-size: 600MB
+      # 单文件上限 / 单请求上限；默认 8GB / 10GB，可用 env 覆盖（单位字节）。
+      # 27 分钟的 1080p 视频约 1.6GB，旧的 500MB 上限会直接拒掉。
+      max-file-size: ${MAX_UPLOAD_SIZE:8589934592}
+      max-request-size: ${MAX_REQUEST_SIZE:10737418240}
+      # 临时落盘目录必须在数据盘上：容器根文件系统往往只有几 GB 空闲，
+      # 大视频在 /tmp 里解析会写满根分区。默认 <DATA_DIR>/tmp。
+      location: ${DATA_DIR:/data}/tmp
 
 album:
   data-dir: ${DATA_DIR:/data}
-  max-upload-size: ${MAX_UPLOAD_SIZE:524288000}
+  max-upload-size: ${MAX_UPLOAD_SIZE:8589934592}
   token-days: ${TOKEN_DAYS:30}
   allowed-origins: ${ALLOWED_ORIGINS:*}
   upload-secret: ${UPLOAD_SECRET:change-me-in-production}

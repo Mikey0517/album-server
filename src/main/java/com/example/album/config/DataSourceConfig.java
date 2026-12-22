@@ -27,6 +27,8 @@ public class DataSourceConfig {
             Files.createDirectories(dataDir);
             Files.createDirectories(cfg.mediaDir());
             Files.createDirectories(cfg.thumbDir());
+            // multipart 临时落盘目录（application.yml 的 spring.servlet.multipart.location）
+            Files.createDirectories(cfg.dataDirPath().resolve("tmp"));
         } catch (IOException e) {
             throw new IllegalStateException(permissionHint(dataDir), e);
         }
